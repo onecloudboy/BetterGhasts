@@ -1,0 +1,17 @@
+name: BetterGhasts
+version: '${project.version}'
+main: com.betterghasts.BetterGhastsPlugin
+api-version: '26.2'
+description: Speeds up ridden Happy Ghasts, with an extra boost above the clouds.
+author: onecloudboy
+
+commands:
+  betterghasts:
+    description: BetterGhasts admin commands.
+    usage: /betterghasts reload
+    permission: betterghasts.admin
+
+permissions:
+  betterghasts.admin:
+    description: Allows reloading the BetterGhasts configuration.
+    default: op
