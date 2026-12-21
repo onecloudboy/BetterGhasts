@@ -7,8 +7,8 @@ author: onecloudboy
 
 commands:
   betterghasts:
-    description: BetterGhasts admin commands.
-    usage: /betterghasts <get|set|reset|reload> [key] [value]
+    description: Configure or reload BetterGhasts.
+    usage: /betterghasts [key [value] | reset | reload]
     permission: betterghasts.admin
 
 permissions:
