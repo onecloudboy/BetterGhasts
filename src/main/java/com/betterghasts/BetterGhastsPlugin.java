@@ -47,6 +47,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     private static final double MIN_SPEED = 0.25;
     private static final double MAX_SPEED = 25.0;
     private static final double DEFAULT_CLOUD_HEIGHT = 196.0;
+    private static final double CLOUD_HEIGHT_HYSTERESIS = 1.0;
     private static final long UPDATE_INTERVAL_TICKS = 2L;
     private static final double EPSILON = 1.0e-6;
     private static final String ADMIN_PERMISSION = "betterghasts.admin";
@@ -63,6 +64,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     );
 
     private final Set<UUID> boostedGhasts = new HashSet<>();
+    private final Set<UUID> cloudBoostedGhasts = new HashSet<>();
     private final AtomicBoolean reloadInProgress = new AtomicBoolean(false);
     private final Object configFileLock = new Object();
 
@@ -134,6 +136,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             }
         }
         boostedGhasts.clear();
+        cloudBoostedGhasts.clear();
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -150,19 +153,26 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         if (event.getEntity() instanceof Player player
                 && event.getDismounted() instanceof HappyGhast ghast
                 && !hasOtherPlayerPassenger(ghast, player.getUniqueId())) {
+            UUID ghastId = ghast.getUniqueId();
             removeSpeedModifier(ghast);
-            boostedGhasts.remove(ghast.getUniqueId());
+            boostedGhasts.remove(ghastId);
+            cloudBoostedGhasts.remove(ghastId);
         }
     }
 
     @EventHandler
     public void onEntitiesUnload(EntitiesUnloadEvent event) {
-        if (boostedGhasts.isEmpty()) {
+        if (boostedGhasts.isEmpty() && cloudBoostedGhasts.isEmpty()) {
             return;
         }
         for (Entity entity : event.getEntities()) {
-            if (entity instanceof HappyGhast ghast && boostedGhasts.remove(ghast.getUniqueId())) {
-                removeSpeedModifier(ghast);
+            if (entity instanceof HappyGhast ghast) {
+                UUID ghastId = ghast.getUniqueId();
+                boolean wasBoosted = boostedGhasts.remove(ghastId);
+                cloudBoostedGhasts.remove(ghastId);
+                if (wasBoosted) {
+                    removeSpeedModifier(ghast);
+                }
             }
         }
     }
@@ -420,7 +430,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         return "# Speed multipliers (1.0 = vanilla, range 0.25 to 25.0).\n"
                 + KEY_SPEED + ": " + s.speed() + "\n"
                 + KEY_CLOUD_SPEED + ": " + s.cloudSpeed() + "\n\n"
-                + "# Y-level counted as above the clouds (vanilla Overworld clouds are Y=192 to Y=196).\n"
+                + "# Player Y-level counted as above the clouds (vanilla Overworld clouds are Y=192 to Y=196).\n"
                 + "# Cloud speed boost is disabled in the Nether and the End.\n"
                 + KEY_CLOUD_HEIGHT + ": " + s.cloudHeight() + "\n";
     }
@@ -600,20 +610,23 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             }
         }
 
-        if (boostedGhasts.isEmpty()) {
-            return;
+        if (!boostedGhasts.isEmpty()) {
+            Iterator<UUID> iterator = boostedGhasts.iterator();
+            while (iterator.hasNext()) {
+                UUID id = iterator.next();
+                if (currentlyRidden == null || !currentlyRidden.contains(id)) {
+                    Entity entity = getServer().getEntity(id);
+                    if (entity instanceof HappyGhast ghast) {
+                        removeSpeedModifier(ghast);
+                    }
+                    iterator.remove();
+                }
+            }
         }
 
-        Iterator<UUID> iterator = boostedGhasts.iterator();
-        while (iterator.hasNext()) {
-            UUID id = iterator.next();
-            if (currentlyRidden == null || !currentlyRidden.contains(id)) {
-                Entity entity = getServer().getEntity(id);
-                if (entity instanceof HappyGhast ghast) {
-                    removeSpeedModifier(ghast);
-                }
-                iterator.remove();
-            }
+        if (!cloudBoostedGhasts.isEmpty()) {
+            Set<UUID> active = currentlyRidden;
+            cloudBoostedGhasts.removeIf(id -> active == null || !active.contains(id));
         }
     }
 
@@ -668,11 +681,31 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     }
 
     private boolean isAboveClouds(HappyGhast ghast) {
+        UUID ghastId = ghast.getUniqueId();
         World.Environment environment = ghast.getWorld().getEnvironment();
         if (environment == World.Environment.NETHER || environment == World.Environment.THE_END) {
+            cloudBoostedGhasts.remove(ghastId);
             return false;
         }
-        return ghast.getLocation().getY() >= cloudHeight;
+
+        // Fallback during EntityMountEvent before the passenger list is updated.
+        double y = ghast.getLocation().getY() + 4.0;
+        for (Entity passenger : ghast.getPassengers()) {
+            if (passenger instanceof Player player) {
+                y = player.getLocation().getY();
+                break;
+            }
+        }
+
+        boolean wasAbove = cloudBoostedGhasts.contains(ghastId);
+        double threshold = wasAbove ? cloudHeight - CLOUD_HEIGHT_HYSTERESIS : cloudHeight;
+        boolean isAbove = y >= threshold;
+        if (isAbove) {
+            cloudBoostedGhasts.add(ghastId);
+        } else {
+            cloudBoostedGhasts.remove(ghastId);
+        }
+        return isAbove;
     }
 
     private boolean hasOtherPlayerPassenger(HappyGhast ghast, UUID excludedPlayerId) {
