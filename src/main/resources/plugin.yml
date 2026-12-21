@@ -8,7 +8,7 @@ author: onecloudboy
 commands:
   betterghasts:
     description: Configure or reload BetterGhasts.
-    usage: /betterghasts [key [value] | reset | reload]
+    usage: /betterghasts [speed|cloud-speed|cloud-height [value] | reset | reload]
     permission: betterghasts.admin
 
 permissions:
