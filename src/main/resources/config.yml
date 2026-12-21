@@ -1,7 +1,7 @@
-# Speed multiplier applied to ridden Happy Ghasts (1.0 = vanilla speed, max 25.0).
+# Speed multiplier applied to ridden Happy Ghasts (1.0 = vanilla speed, range 0.25 to 25.0).
 normal-speed-multiplier: 2.0
 
-# Speed multiplier applied to ridden Happy Ghasts above the clouds (1.0 = vanilla speed, max 25.0).
+# Speed multiplier applied to ridden Happy Ghasts above the clouds (1.0 = vanilla speed, range 0.25 to 25.0).
 above-clouds-speed-multiplier: 4.0
 
 # Y-level at or above which a Happy Ghast counts as above the clouds.

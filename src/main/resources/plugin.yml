@@ -8,10 +8,10 @@ author: onecloudboy
 commands:
   betterghasts:
     description: BetterGhasts admin commands.
-    usage: /betterghasts reload
+    usage: /betterghasts <get|set|reset|reload> [key] [value]
     permission: betterghasts.admin
 
 permissions:
   betterghasts.admin:
-    description: Allows reloading the BetterGhasts configuration.
+    description: Allows managing and reloading the BetterGhasts configuration.
     default: op
