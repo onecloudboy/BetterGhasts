@@ -34,7 +34,7 @@ Output JAR: `target/betterghasts-2.1.0-26.2.jar`
 
 ## Installation
 
-1. Download the [latest JAR](https://github.com/onecloudboy/BetterGhasts/releases/latest/download/betterghasts-2.0.2-26.2.jar).
+1. Download the [latest JAR](https://github.com/onecloudboy/BetterGhasts/releases/latest/download/betterghasts-2.1.0-26.2.jar).
 2. Copy the JAR into your server's `plugins/` directory.
 3. Start or restart the server.
 4. Edit `plugins/BetterGhasts/config.yml` (and run `/betterghasts reload`), or configure settings directly in-game with `/betterghasts`.
