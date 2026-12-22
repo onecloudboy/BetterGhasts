@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -17,7 +18,10 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.TextComponent;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
+import net.kyori.adventure.text.format.TextColor;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
@@ -38,6 +42,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDismountEvent;
 import org.bukkit.event.entity.EntityMountEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.world.EntitiesUnloadEvent;
 import org.bukkit.inventory.EquipmentSlotGroup;
 import org.bukkit.plugin.IllegalPluginAccessException;
@@ -58,16 +63,12 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     private static final int MAX_LOG_ERROR_LENGTH = 200;
     private static final String ADMIN_PERMISSION = "betterghasts.admin";
     private static final Pattern DECIMAL_PATTERN = Pattern.compile("[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)");
+    private static final Pattern LINE_BREAK_PATTERN = Pattern.compile("\\R");
 
     private static final String KEY_SPEED = "speed";
     private static final String KEY_CLOUD_SPEED = "cloud-speed";
     private static final String KEY_CLOUD_HEIGHT = "cloud-height";
     private static final List<String> CONFIG_KEYS = List.of(
-            KEY_SPEED,
-            KEY_CLOUD_SPEED,
-            KEY_CLOUD_HEIGHT
-    );
-    private static final Set<String> CONFIG_KEYS_SET = Set.of(
             KEY_SPEED,
             KEY_CLOUD_SPEED,
             KEY_CLOUD_HEIGHT
@@ -79,6 +80,22 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             "reset",
             "reload"
     );
+    private static final List<String> SPEED_SUGGESTIONS = List.of("1.0", "2.0");
+    private static final List<String> CLOUD_SPEED_SUGGESTIONS = List.of("1.0", "4.0");
+    private static final List<String> CLOUD_HEIGHT_SUGGESTIONS = List.of("192.0", "196.0");
+
+    // Unified "Cloud & Slate" command palette.
+    private static final TextColor COLOR_BRAND = TextColor.color(0x7DD3FC);
+    private static final TextColor COLOR_VALUE = TextColor.color(0xFFFFFF);
+    private static final TextColor COLOR_LABEL = TextColor.color(0xA8B3C2);
+    private static final TextColor COLOR_MUTED = TextColor.color(0x7B8794);
+    private static final TextColor COLOR_SUCCESS = TextColor.color(0x86EFAC);
+    private static final TextColor COLOR_WARNING = TextColor.color(0xFCD34D);
+    private static final TextColor COLOR_ERROR = TextColor.color(0xF87171);
+    private static final Component MESSAGE_PREFIX = Component.text()
+            .append(Component.text("BetterGhasts", COLOR_BRAND))
+            .append(Component.text(" › ", COLOR_MUTED))
+            .build();
 
     private final Set<UUID> boostedGhasts = new HashSet<>();
     private final Set<UUID> cloudBoostedGhasts = new HashSet<>();
@@ -93,6 +110,8 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
 
     private double speed = DEFAULT_SPEED;
     private double cloudSpeed = DEFAULT_CLOUD_SPEED;
+    private double speedModifierAmount = computeModifierAmount(DEFAULT_SPEED);
+    private double cloudSpeedModifierAmount = computeModifierAmount(DEFAULT_CLOUD_SPEED);
     private double cloudHeight = DEFAULT_CLOUD_HEIGHT;
 
     private long settingsVersion = 0L;
@@ -127,21 +146,12 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         }
 
         getServer().getPluginManager().registerEvents(this, this);
-        updateRiddenGhasts();
-        updateTask = getServer().getScheduler().runTaskTimer(
-                this,
-                this::updateRiddenGhasts,
-                UPDATE_INTERVAL_TICKS,
-                UPDATE_INTERVAL_TICKS
-        );
+        syncRiddenGhasts();
     }
 
     @Override
     public void onDisable() {
-        if (updateTask != null) {
-            updateTask.cancel();
-            updateTask = null;
-        }
+        stopUpdateTask();
 
         if ((savePending || saveInProgress.get()) && configPath != null) {
             Set<String> keysToFlush = new HashSet<>(inFlightKeys);
@@ -153,19 +163,14 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             pendingSaveNonPlayerSender = null;
             if (!keysToFlush.isEmpty()) {
                 try {
-                    writeConfigAtomically(configPath, snapshotSettings(keysToFlush));
+                    writeConfigAtomically(configPath, snapshotSettings(Set.copyOf(keysToFlush)));
                 } catch (IOException ex) {
                     getLogger().warning("Failed to flush config.yml on disable: " + sanitizeForLog(ex.getMessage()));
                 }
             }
         }
 
-        for (World world : getServer().getWorlds()) {
-            for (HappyGhast ghast : world.getEntitiesByClass(HappyGhast.class)) {
-                removeSpeedModifier(ghast);
-            }
-        }
-        boostedGhasts.clear();
+        removeAllBoostedModifiers();
         cloudBoostedGhasts.clear();
     }
 
@@ -175,6 +180,16 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                 && event.getMount() instanceof HappyGhast ghast
                 && ghast.isValid() && !ghast.isDead()) {
             applySpeedModifier(ghast);
+            ensureUpdateTaskRunning();
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        if (event.getPlayer().getVehicle() instanceof HappyGhast ghast
+                && ghast.isValid() && !ghast.isDead()) {
+            applySpeedModifier(ghast);
+            ensureUpdateTaskRunning();
         }
     }
 
@@ -184,8 +199,9 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                 && event.getDismounted() instanceof HappyGhast ghast
                 && !hasOtherPlayerPassenger(ghast, player.getUniqueId())) {
             UUID ghastId = ghast.getUniqueId();
-            removeSpeedModifier(ghast);
-            boostedGhasts.remove(ghastId);
+            if (boostedGhasts.remove(ghastId)) {
+                removeSpeedModifier(ghast);
+            }
             cloudBoostedGhasts.remove(ghastId);
         }
     }
@@ -210,12 +226,12 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!sender.hasPermission(ADMIN_PERMISSION)) {
-            sender.sendMessage(Component.text("You do not have permission to use this command.", NamedTextColor.RED));
+            sender.sendMessage(prefixed("You do not have permission to use this command.", COLOR_ERROR));
             return true;
         }
 
         if (args.length == 0) {
-            sender.sendMessage(Component.text("BetterGhasts: " + formatSettings(), NamedTextColor.GREEN));
+            sendSettingsCard(sender, label);
             return true;
         }
 
@@ -227,15 +243,12 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                     resetToDefaults();
                     pendingDirtyKeys.addAll(CONFIG_KEYS);
                     settingsVersion++;
-                    updateRiddenGhasts();
+                    syncRiddenGhasts();
                     queueAsyncSave(sender);
-                    sender.sendMessage(Component.text("Reset to defaults: " + formatSettings(), NamedTextColor.GREEN));
+                    sender.sendMessage(prefixedWithSettings("Reset to defaults", COLOR_SUCCESS));
                 }
                 default -> {
-                    String value = formatValue(arg);
-                    if (value != null) {
-                        sender.sendMessage(Component.text(arg + ": " + value, NamedTextColor.GREEN));
-                    } else {
+                    if (!sendSingleSetting(sender, label, arg)) {
                         sendUsage(sender, label);
                     }
                 }
@@ -258,51 +271,154 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         }
         if (args.length == 1) {
             String prefix = args[0].toLowerCase(Locale.ROOT);
-            return ARG1_OPTIONS.stream().filter(s -> s.startsWith(prefix)).toList();
+            return filterByPrefix(ARG1_OPTIONS, prefix);
         }
         if (args.length == 2) {
             String key = args[0].toLowerCase(Locale.ROOT);
             List<String> suggestions = switch (key) {
-                case KEY_SPEED -> List.of("1.0", "2.0");
-                case KEY_CLOUD_SPEED -> List.of("1.0", "4.0");
-                case KEY_CLOUD_HEIGHT -> List.of("192.0", "196.0");
+                case KEY_SPEED -> SPEED_SUGGESTIONS;
+                case KEY_CLOUD_SPEED -> CLOUD_SPEED_SUGGESTIONS;
+                case KEY_CLOUD_HEIGHT -> CLOUD_HEIGHT_SUGGESTIONS;
                 default -> List.of();
             };
+            if (suggestions.isEmpty()) {
+                return List.of();
+            }
             String prefix = args[1].toLowerCase(Locale.ROOT);
-            return suggestions.stream().filter(s -> s.startsWith(prefix)).toList();
+            return filterByPrefix(suggestions, prefix);
         }
         return List.of();
     }
 
+    private static List<String> filterByPrefix(List<String> options, String prefix) {
+        List<String> matches = new ArrayList<>(options.size());
+        for (String option : options) {
+            if (option.startsWith(prefix)) {
+                matches.add(option);
+            }
+        }
+        return matches;
+    }
+
     private void sendUsage(CommandSender sender, String label) {
-        sender.sendMessage(Component.text(
-                "Usage: /" + label + " [speed|cloud-speed|cloud-height [value] | reset | reload]",
-                NamedTextColor.YELLOW
-        ));
+        boolean interactive = sender instanceof Player;
+        String base = "/" + label;
+        sender.sendMessage(Component.text()
+                .append(cardHeader("Usage"))
+                .append(Component.newline())
+                .append(buildUsageRow(interactive, base, null, "Show settings", base))
+                .append(Component.newline())
+                .append(buildUsageRow(interactive, base, "<key> [value]", "Set a value", base + " "))
+                .append(Component.newline())
+                .append(buildUsageRow(interactive, base, "reset", "Restore defaults", base + " reset"))
+                .append(Component.newline())
+                .append(buildUsageRow(interactive, base, "reload", "Reload config.yml", base + " reload"))
+                .append(Component.newline())
+                .append(cardRow(Component.text("Keys: " + String.join(", ", CONFIG_KEYS), COLOR_MUTED)))
+                .build());
+    }
+
+    private static Component buildUsageRow(
+            boolean interactive,
+            String baseCommand,
+            String argsText,
+            String description,
+            String suggestCommand
+    ) {
+        TextComponent.Builder content = Component.text()
+                .append(Component.text(baseCommand, COLOR_BRAND));
+        if (argsText != null) {
+            content.append(Component.text(" " + argsText, COLOR_VALUE));
+        }
+        content.append(Component.text(" - ", COLOR_MUTED))
+                .append(Component.text(description, COLOR_LABEL));
+
+        Component row = cardRow(content.build());
+        if (!interactive) {
+            return row;
+        }
+        return row.hoverEvent(HoverEvent.showText(Component.text("Click to fill " + suggestCommand, COLOR_MUTED)))
+                .clickEvent(ClickEvent.suggestCommand(suggestCommand));
+    }
+
+    private void sendSettingsCard(CommandSender sender, String label) {
+        boolean interactive = sender instanceof Player;
+        TextComponent.Builder message = Component.text().append(cardHeader("Settings"));
+        for (String key : CONFIG_KEYS) {
+            message.append(Component.newline()).append(buildSettingRow(interactive, label, key));
+        }
+        sender.sendMessage(message.build());
+    }
+
+    private Component buildSettingRow(boolean interactive, String label, String key) {
+        double current = currentSettingValue(key);
+        Component row = cardRow(Component.text()
+                .append(Component.text(key + " ", COLOR_LABEL))
+                .append(Component.text(formatSettingValue(key, current), COLOR_VALUE))
+                .build());
+        if (!interactive) {
+            return row;
+        }
+        String suggest = "/" + label + " " + key + " ";
+        Component tooltip = Component.text()
+                .append(Component.text(settingMeta(key), COLOR_LABEL))
+                .append(Component.newline())
+                .append(Component.text("Click to edit", COLOR_MUTED))
+                .build();
+        return row.hoverEvent(HoverEvent.showText(tooltip))
+                .clickEvent(ClickEvent.suggestCommand(suggest));
+    }
+
+    private boolean sendSingleSetting(CommandSender sender, String label, String key) {
+        if (!CONFIG_KEYS.contains(key)) {
+            return false;
+        }
+        double current = currentSettingValue(key);
+        Component body = Component.text()
+                .append(Component.text(key + " ", COLOR_LABEL))
+                .append(Component.text(formatSettingValue(key, current), COLOR_VALUE))
+                .append(Component.text(" (" + settingMeta(key) + ")", COLOR_MUTED))
+                .build();
+        Component message = prefixed(body);
+        if (sender instanceof Player) {
+            String suggest = "/" + label + " " + key + " ";
+            message = message.hoverEvent(HoverEvent.showText(Component.text("Click to edit", COLOR_MUTED)))
+                    .clickEvent(ClickEvent.suggestCommand(suggest));
+        }
+        sender.sendMessage(message);
+        return true;
     }
 
     private boolean applySetting(CommandSender sender, String key, String rawValue) {
+        double oldValue;
+        double newValue;
         switch (key) {
             case KEY_SPEED -> {
                 Double value = parseBoundedDecimal(sender, key, rawValue, MIN_SPEED, MAX_SPEED);
                 if (value == null) {
                     return true;
                 }
-                speed = value;
+                oldValue = speed;
+                newValue = value;
+                setSpeed(newValue);
             }
             case KEY_CLOUD_SPEED -> {
                 Double value = parseBoundedDecimal(sender, key, rawValue, MIN_SPEED, MAX_SPEED);
                 if (value == null) {
                     return true;
                 }
-                cloudSpeed = value;
+                oldValue = cloudSpeed;
+                newValue = value;
+                setCloudSpeed(newValue);
             }
             case KEY_CLOUD_HEIGHT -> {
                 Double value = parseBoundedDecimal(sender, key, rawValue, MIN_CLOUD_HEIGHT, MAX_CLOUD_HEIGHT);
                 if (value == null) {
                     return true;
                 }
-                cloudHeight = value;
+                oldValue = cloudHeight;
+                newValue = value;
+                cloudHeight = newValue;
             }
             default -> {
                 return false;
@@ -311,19 +427,37 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
 
         pendingDirtyKeys.add(key);
         settingsVersion++;
-        updateRiddenGhasts();
+        syncRiddenGhasts();
         queueAsyncSave(sender);
-        sender.sendMessage(Component.text("Set " + key + " to " + formatValue(key) + ".", NamedTextColor.GREEN));
+
+        String formattedNew = formatSettingValue(key, newValue);
+        if (Math.abs(newValue - oldValue) <= EPSILON) {
+            sender.sendMessage(prefixed(Component.text()
+                    .append(Component.text(key + " already ", COLOR_LABEL))
+                    .append(Component.text(formattedNew, COLOR_VALUE))
+                    .build()));
+        } else {
+            sender.sendMessage(prefixed(Component.text()
+                    .append(Component.text(key + " ", COLOR_LABEL))
+                    .append(Component.text(formatSettingValue(key, oldValue), COLOR_VALUE))
+                    .append(Component.text(" → ", COLOR_MUTED))
+                    .append(Component.text(formattedNew, COLOR_SUCCESS))
+                    .build()));
+        }
         return true;
     }
 
     private Double parseBoundedDecimal(CommandSender sender, String key, String rawValue, double min, double max) {
         Double value = parseDecimalDouble(rawValue);
         if (value == null || value < min || value > max) {
-            sender.sendMessage(Component.text(
-                    "Value for " + key + " must be a decimal number between " + min + " and " + max + ".",
-                    NamedTextColor.RED
-            ));
+            sender.sendMessage(prefixed(Component.text()
+                    .append(Component.text(key, COLOR_VALUE))
+                    .append(Component.text(" must be a decimal number between ", COLOR_ERROR))
+                    .append(Component.text(Double.toString(min), COLOR_VALUE))
+                    .append(Component.text(" and ", COLOR_ERROR))
+                    .append(Component.text(Double.toString(max), COLOR_VALUE))
+                    .append(Component.text(".", COLOR_ERROR))
+                    .build()));
             return null;
         }
         return value;
@@ -333,40 +467,108 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         if (!DECIMAL_PATTERN.matcher(rawValue).matches()) {
             return null;
         }
-        try {
-            double value = Double.parseDouble(rawValue);
-            if (!Double.isFinite(value)) {
-                return null;
-            }
-            return value == 0.0 ? 0.0 : value;
-        } catch (NumberFormatException ex) {
+        double value = Double.parseDouble(rawValue);
+        if (!Double.isFinite(value)) {
             return null;
         }
+        return value == 0.0 ? 0.0 : value;
     }
 
-    private String formatValue(String key) {
+    private double currentSettingValue(String key) {
         return switch (key) {
-            case KEY_SPEED -> speed + "x";
-            case KEY_CLOUD_SPEED -> cloudSpeed + "x";
-            case KEY_CLOUD_HEIGHT -> Double.toString(cloudHeight);
-            default -> null;
+            case KEY_SPEED -> speed;
+            case KEY_CLOUD_SPEED -> cloudSpeed;
+            case KEY_CLOUD_HEIGHT -> cloudHeight;
+            default -> throw new IllegalArgumentException("Unknown key: " + key);
         };
     }
 
-    private String formatSettings() {
-        return KEY_SPEED + "=" + speed + "x, "
-                + KEY_CLOUD_SPEED + "=" + cloudSpeed + "x, "
-                + KEY_CLOUD_HEIGHT + "=" + cloudHeight;
+    private static String formatSettingValue(String key, double value) {
+        return KEY_CLOUD_HEIGHT.equals(key) ? Double.toString(value) : value + "x";
+    }
+
+    private static String settingMeta(String key) {
+        return switch (key) {
+            case KEY_SPEED -> "default " + DEFAULT_SPEED + "x, " + MIN_SPEED + " to " + MAX_SPEED;
+            case KEY_CLOUD_SPEED -> "default " + DEFAULT_CLOUD_SPEED + "x, " + MIN_SPEED + " to " + MAX_SPEED;
+            case KEY_CLOUD_HEIGHT -> "default " + DEFAULT_CLOUD_HEIGHT + ", " + MIN_CLOUD_HEIGHT + " to " + MAX_CLOUD_HEIGHT;
+            default -> throw new IllegalArgumentException("Unknown key: " + key);
+        };
+    }
+
+    private Component formatSettingsInline() {
+        return Component.text()
+                .append(Component.text(KEY_SPEED + " ", COLOR_LABEL))
+                .append(Component.text(speed + "x", COLOR_VALUE))
+                .append(Component.text(", ", COLOR_MUTED))
+                .append(Component.text(KEY_CLOUD_SPEED + " ", COLOR_LABEL))
+                .append(Component.text(cloudSpeed + "x", COLOR_VALUE))
+                .append(Component.text(", ", COLOR_MUTED))
+                .append(Component.text(KEY_CLOUD_HEIGHT + " ", COLOR_LABEL))
+                .append(Component.text(Double.toString(cloudHeight), COLOR_VALUE))
+                .build();
+    }
+
+    private static Component prefixed(Component body) {
+        return MESSAGE_PREFIX.append(body);
+    }
+
+    private static Component prefixed(String text, TextColor color) {
+        return MESSAGE_PREFIX.append(Component.text(text, color));
+    }
+
+    private Component prefixedWithSettings(String text, TextColor color) {
+        return MESSAGE_PREFIX.append(Component.text()
+                .append(Component.text(text, color))
+                .append(Component.text(" (", COLOR_MUTED))
+                .append(formatSettingsInline())
+                .append(Component.text(")", COLOR_MUTED))
+                .build());
+    }
+
+    private static Component cardHeader(String section) {
+        return Component.text()
+                .append(Component.text("BetterGhasts", COLOR_BRAND))
+                .append(Component.text(" (", COLOR_MUTED))
+                .append(Component.text(section, COLOR_LABEL))
+                .append(Component.text(")", COLOR_MUTED))
+                .build();
+    }
+
+    private static Component cardRow(Component content) {
+        return Component.text()
+                .append(Component.text("│ ", COLOR_MUTED))
+                .append(content)
+                .build();
     }
 
     private void resetToDefaults() {
-        speed = DEFAULT_SPEED;
-        cloudSpeed = DEFAULT_CLOUD_SPEED;
+        setSpeed(DEFAULT_SPEED);
+        setCloudSpeed(DEFAULT_CLOUD_SPEED);
         cloudHeight = DEFAULT_CLOUD_HEIGHT;
     }
 
-    private ConfigSnapshot snapshotSettings(Set<String> dirtyKeys) {
-        return new ConfigSnapshot(settingsVersion, speed, cloudSpeed, cloudHeight, Set.copyOf(dirtyKeys));
+    private static double computeModifierAmount(double multiplier) {
+        // Vanilla Happy Ghast speed scales with FLYING_SPEED^2
+        // (getRiddenInput uses 3.9 * FLYING_SPEED; travel uses 5/3 * FLYING_SPEED).
+        // Entity.getInputVector normalizes input length above 1.0, so diagonal or
+        // ascending flight begins saturating earlier (~13.1x / ~8.8x) than level
+        // straight flight (~26.3x).
+        return Math.sqrt(multiplier) - 1.0;
+    }
+
+    private void setSpeed(double value) {
+        speed = value;
+        speedModifierAmount = computeModifierAmount(value);
+    }
+
+    private void setCloudSpeed(double value) {
+        cloudSpeed = value;
+        cloudSpeedModifierAmount = computeModifierAmount(value);
+    }
+
+    private ConfigSnapshot snapshotSettings(Set<String> immutableDirtyKeys) {
+        return new ConfigSnapshot(settingsVersion, speed, cloudSpeed, cloudHeight, immutableDirtyKeys);
     }
 
     private void queueAsyncSave(CommandSender sender) {
@@ -412,9 +614,9 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                                 getLogger().warning("Failed to save config.yml: " + finalError);
                                 CommandSender target = playerId != null ? getServer().getPlayer(playerId) : nonPlayerSender;
                                 if (target != null && isEnabled()) {
-                                    target.sendMessage(Component.text(
+                                    target.sendMessage(prefixed(
                                             "Updated in memory, but failed to save config.yml. Check console.",
-                                            NamedTextColor.RED
+                                            COLOR_ERROR
                                     ));
                                 }
                             }
@@ -459,7 +661,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             }
             String content = Files.exists(targetPath)
                     ? updateConfigContent(Files.readString(targetPath, StandardCharsets.UTF_8), snapshot)
-                    : renderConfigYaml(snapshot);
+                    : renderConfigYaml(snapshot.speed(), snapshot.cloudSpeed(), snapshot.cloudHeight());
 
             Path tempPath = targetPath.resolveSibling(targetPath.getFileName() + ".tmp");
             boolean moved = false;
@@ -484,49 +686,52 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         }
     }
 
+    // Caller must hold configFileLock and verify targetPath does not exist.
     private void createDefaultConfigIfMissing(Path targetPath) throws IOException {
-        synchronized (configFileLock) {
-            if (Files.exists(targetPath)) {
-                return;
-            }
-            Path parent = targetPath.getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-            ConfigSnapshot defaults = new ConfigSnapshot(
-                    -1L,
-                    DEFAULT_SPEED,
-                    DEFAULT_CLOUD_SPEED,
-                    DEFAULT_CLOUD_HEIGHT,
-                    CONFIG_KEYS_SET
+        Path parent = targetPath.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        try {
+            Files.writeString(
+                    targetPath,
+                    renderConfigYaml(DEFAULT_SPEED, DEFAULT_CLOUD_SPEED, DEFAULT_CLOUD_HEIGHT),
+                    StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE_NEW
             );
-            try {
-                Files.writeString(
-                        targetPath,
-                        renderConfigYaml(defaults),
-                        StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE_NEW
-                );
-            } catch (FileAlreadyExistsException ignored) {
-                // Created concurrently; leave the new file intact.
-            }
+        } catch (FileAlreadyExistsException ignored) {
+            // Created concurrently; leave the new file intact.
         }
     }
 
     private static String updateConfigContent(String existing, ConfigSnapshot snapshot) {
         String lineSep = existing.contains("\r\n") ? "\r\n" : "\n";
-        String[] rawLines = existing.split("\\R", -1);
+        String[] rawLines = LINE_BREAK_PATTERN.split(existing, -1);
         int lineCount = rawLines.length;
         if (lineCount > 0 && rawLines[lineCount - 1].isEmpty()) {
             lineCount--;
         }
 
+        int keyCount = CONFIG_KEYS.size();
+        String[] formattedValues = new String[keyCount];
         Set<String> remaining = new HashSet<>(snapshot.dirtyKeys());
+        for (int k = 0; k < keyCount; k++) {
+            String key = CONFIG_KEYS.get(k);
+            if (remaining.contains(key)) {
+                formattedValues[k] = snapshotValueString(snapshot, key);
+            }
+        }
+
         StringBuilder out = new StringBuilder(existing.length() + 64);
         for (int i = 0; i < lineCount; i++) {
             String line = rawLines[i];
-            for (String key : snapshot.dirtyKeys()) {
-                String updated = replaceTopLevelKey(line, key, snapshotValueString(snapshot, key));
+            for (int k = 0; k < keyCount; k++) {
+                String formatted = formattedValues[k];
+                if (formatted == null) {
+                    continue;
+                }
+                String key = CONFIG_KEYS.get(k);
+                String updated = replaceTopLevelKey(line, key, formatted);
                 if (updated != null) {
                     line = updated;
                     remaining.remove(key);
@@ -536,9 +741,10 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             out.append(line).append(lineSep);
         }
 
-        for (String key : CONFIG_KEYS) {
+        for (int k = 0; k < keyCount; k++) {
+            String key = CONFIG_KEYS.get(k);
             if (remaining.contains(key)) {
-                out.append(key).append(": ").append(snapshotValueString(snapshot, key)).append(lineSep);
+                out.append(key).append(": ").append(formattedValues[k]).append(lineSep);
             }
         }
         return out.toString();
@@ -579,22 +785,23 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         return line.substring(0, pos) + formattedValue;
     }
 
-    private static String renderConfigYaml(ConfigSnapshot s) {
+    // Keep comments and layout in sync with src/main/resources/config.yml.
+    private static String renderConfigYaml(double speedValue, double cloudSpeedValue, double cloudHeightValue) {
         return "# Speed multipliers (1.0 = vanilla, range 0.25 to 25.0).\n"
-                + KEY_SPEED + ": " + s.speed() + "\n"
-                + KEY_CLOUD_SPEED + ": " + s.cloudSpeed() + "\n\n"
+                + KEY_SPEED + ": " + speedValue + "\n"
+                + KEY_CLOUD_SPEED + ": " + cloudSpeedValue + "\n\n"
                 + "# Player Y-level counted as above the clouds (vanilla Overworld clouds are Y=192 to Y=196, range -2048 to 2048).\n"
                 + "# Cloud speed boost is disabled in the Nether and the End.\n"
-                + KEY_CLOUD_HEIGHT + ": " + s.cloudHeight() + "\n";
+                + KEY_CLOUD_HEIGHT + ": " + cloudHeightValue + "\n";
     }
 
     private void startAsyncReload(CommandSender sender) {
         if (saveInProgress.get() || savePending) {
-            sender.sendMessage(Component.text("Config save in progress. Try reloading again shortly.", NamedTextColor.YELLOW));
+            sender.sendMessage(prefixed("Config save in progress. Try reloading shortly.", COLOR_WARNING));
             return;
         }
         if (!reloadInProgress.compareAndSet(false, true)) {
-            sender.sendMessage(Component.text("Reload already in progress.", NamedTextColor.YELLOW));
+            sender.sendMessage(prefixed("Reload already in progress.", COLOR_WARNING));
             return;
         }
 
@@ -655,7 +862,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             });
         } catch (IllegalPluginAccessException ex) {
             reloadInProgress.set(false);
-            sender.sendMessage(Component.text("Could not schedule reload.", NamedTextColor.RED));
+            sender.sendMessage(prefixed("Could not schedule reload.", COLOR_ERROR));
         }
     }
 
@@ -668,105 +875,96 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     ) {
         if (versionAtStart != settingsVersion) {
             if (target != null) {
-                target.sendMessage(Component.text("Reload skipped because settings changed while reloading.", NamedTextColor.YELLOW));
+                target.sendMessage(prefixed("Reload skipped because settings changed while reloading.", COLOR_WARNING));
             }
             return;
         }
         if (error != null) {
             getLogger().warning("Failed to reload config.yml: " + error);
             if (target != null) {
-                target.sendMessage(Component.text("Failed to reload config.yml. Check console. Keeping previous settings.", NamedTextColor.RED));
+                target.sendMessage(prefixed("Failed to reload config.yml. Check console. Keeping previous settings.", COLOR_ERROR));
             }
             return;
         }
         if (missingFile) {
             resetToDefaults();
-            updateRiddenGhasts();
+            syncRiddenGhasts();
             getLogger().warning("config.yml was not found; recreated default config.");
             if (target != null) {
-                target.sendMessage(Component.text("config.yml not found; recreated defaults: " + formatSettings(), NamedTextColor.YELLOW));
+                target.sendMessage(prefixedWithSettings("config.yml not found; recreated defaults", COLOR_WARNING));
             }
             return;
         }
 
         loadSettings(loaded);
-        updateRiddenGhasts();
+        syncRiddenGhasts();
         if (target != null) {
-            target.sendMessage(Component.text("Reloaded: " + formatSettings(), NamedTextColor.GREEN));
+            target.sendMessage(prefixedWithSettings("Reloaded", COLOR_SUCCESS));
         }
     }
 
     private void loadSettings(FileConfiguration config) {
         for (String key : config.getKeys(false)) {
-            if (!CONFIG_KEYS_SET.contains(key)) {
+            if (!CONFIG_KEYS.contains(key)) {
                 getLogger().warning(
                         "Unknown config key '" + sanitizeForLog(key)
                                 + "' ignored. Valid keys: " + String.join(", ", CONFIG_KEYS) + "."
                 );
             }
         }
-        speed = readSpeed(config, KEY_SPEED, DEFAULT_SPEED);
-        cloudSpeed = readSpeed(config, KEY_CLOUD_SPEED, DEFAULT_CLOUD_SPEED);
-        cloudHeight = readCloudHeight(config, KEY_CLOUD_HEIGHT, DEFAULT_CLOUD_HEIGHT);
+        setSpeed(readClampedDouble(config, KEY_SPEED, DEFAULT_SPEED, MIN_SPEED, MAX_SPEED, true));
+        setCloudSpeed(readClampedDouble(config, KEY_CLOUD_SPEED, DEFAULT_CLOUD_SPEED, MIN_SPEED, MAX_SPEED, true));
+        cloudHeight = readClampedDouble(
+                config,
+                KEY_CLOUD_HEIGHT,
+                DEFAULT_CLOUD_HEIGHT,
+                MIN_CLOUD_HEIGHT,
+                MAX_CLOUD_HEIGHT,
+                false
+        );
     }
 
-    private double readSpeed(FileConfiguration config, String path, double defaultValue) {
+    private double readClampedDouble(
+            FileConfiguration config,
+            String path,
+            double defaultValue,
+            double min,
+            double max,
+            boolean requirePositive
+    ) {
         Double raw = readNumber(config, path, defaultValue);
         if (raw == null) {
             return defaultValue;
         }
         double value = raw;
-        if (!Double.isFinite(value) || value <= 0.0) {
+        if (!Double.isFinite(value) || (requirePositive && value <= 0.0)) {
             getLogger().warning("Invalid value for '" + path + "' (" + value + "); using default " + defaultValue + ".");
             return defaultValue;
         }
-        if (value < MIN_SPEED) {
-            getLogger().warning("Value for '" + path + "' (" + value + ") is below " + MIN_SPEED + "; clamping to " + MIN_SPEED + ".");
-            return MIN_SPEED;
+        if (value < min) {
+            getLogger().warning("Value for '" + path + "' (" + value + ") is below " + min + "; clamping to " + min + ".");
+            return min;
         }
-        if (value > MAX_SPEED) {
-            getLogger().warning("Value for '" + path + "' (" + value + ") exceeds " + MAX_SPEED + "; clamping to " + MAX_SPEED + ".");
-            return MAX_SPEED;
-        }
-        return value;
-    }
-
-    private double readCloudHeight(FileConfiguration config, String path, double defaultValue) {
-        Double raw = readNumber(config, path, defaultValue);
-        if (raw == null) {
-            return defaultValue;
-        }
-        double value = raw;
-        if (!Double.isFinite(value)) {
-            getLogger().warning("Invalid value for '" + path + "' (" + value + "); using default " + defaultValue + ".");
-            return defaultValue;
-        }
-        if (value < MIN_CLOUD_HEIGHT) {
-            getLogger().warning("Value for '" + path + "' (" + value + ") is below " + MIN_CLOUD_HEIGHT + "; clamping to " + MIN_CLOUD_HEIGHT + ".");
-            return MIN_CLOUD_HEIGHT;
-        }
-        if (value > MAX_CLOUD_HEIGHT) {
-            getLogger().warning("Value for '" + path + "' (" + value + ") exceeds " + MAX_CLOUD_HEIGHT + "; clamping to " + MAX_CLOUD_HEIGHT + ".");
-            return MAX_CLOUD_HEIGHT;
+        if (value > max) {
+            getLogger().warning("Value for '" + path + "' (" + value + ") exceeds " + max + "; clamping to " + max + ".");
+            return max;
         }
         return value == 0.0 ? 0.0 : value;
     }
 
     private Double readNumber(FileConfiguration config, String path, double defaultValue) {
-        if (!config.contains(path, true)) {
+        Object raw = config.get(path, null);
+        if (raw == null) {
             return null;
         }
-        Object raw = config.get(path, null);
         if (!(raw instanceof Number number)) {
-            warnInvalidType(path, "number", raw, defaultValue);
+            getLogger().warning(
+                    "Invalid type for '" + path + "' (expected number, got "
+                            + raw.getClass().getSimpleName() + "); using default " + defaultValue + "."
+            );
             return null;
         }
         return number.doubleValue();
-    }
-
-    private void warnInvalidType(String path, String expected, Object raw, Object defaultValue) {
-        String typeName = raw == null ? "null" : raw.getClass().getSimpleName();
-        getLogger().warning("Invalid type for '" + path + "' (expected " + expected + ", got " + typeName + "); using default " + defaultValue + ".");
     }
 
     private static String sanitizeForLog(String text) {
@@ -790,24 +988,63 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         return out.toString().trim();
     }
 
-    private void updateRiddenGhasts() {
+    private void syncRiddenGhasts() {
+        if (updateRiddenGhasts()) {
+            ensureUpdateTaskRunning();
+        } else {
+            stopUpdateTask();
+        }
+    }
+
+    private void pollRiddenGhasts() {
+        if (!updateRiddenGhasts()) {
+            stopUpdateTask();
+        }
+    }
+
+    private void ensureUpdateTaskRunning() {
+        if (updateTask == null && isEnabled()) {
+            updateTask = getServer().getScheduler().runTaskTimer(
+                    this,
+                    this::pollRiddenGhasts,
+                    UPDATE_INTERVAL_TICKS,
+                    UPDATE_INTERVAL_TICKS
+            );
+        }
+    }
+
+    private void stopUpdateTask() {
+        if (updateTask != null) {
+            updateTask.cancel();
+            updateTask = null;
+        }
+    }
+
+    private boolean updateRiddenGhasts() {
         Set<UUID> currentlyRidden = null;
         for (Player player : getServer().getOnlinePlayers()) {
             if (player.getVehicle() instanceof HappyGhast ghast && ghast.isValid() && !ghast.isDead()) {
                 if (currentlyRidden == null) {
                     currentlyRidden = new HashSet<>();
                 }
-                if (currentlyRidden.add(ghast.getUniqueId())) {
-                    applySpeedModifier(ghast);
+                UUID ghastId = ghast.getUniqueId();
+                if (currentlyRidden.add(ghastId)) {
+                    applySpeedModifier(ghast, ghastId);
                 }
             }
+        }
+
+        if (currentlyRidden == null) {
+            removeAllBoostedModifiers();
+            cloudBoostedGhasts.clear();
+            return false;
         }
 
         if (!boostedGhasts.isEmpty()) {
             Iterator<UUID> iterator = boostedGhasts.iterator();
             while (iterator.hasNext()) {
                 UUID id = iterator.next();
-                if (currentlyRidden == null || !currentlyRidden.contains(id)) {
+                if (!currentlyRidden.contains(id)) {
                     Entity entity = getServer().getEntity(id);
                     if (entity instanceof HappyGhast ghast) {
                         removeSpeedModifier(ghast);
@@ -818,28 +1055,39 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         }
 
         if (!cloudBoostedGhasts.isEmpty()) {
-            Set<UUID> active = currentlyRidden;
-            cloudBoostedGhasts.removeIf(id -> active == null || !active.contains(id));
+            cloudBoostedGhasts.retainAll(currentlyRidden);
         }
+        return true;
+    }
+
+    private void removeAllBoostedModifiers() {
+        if (boostedGhasts.isEmpty()) {
+            return;
+        }
+        for (UUID id : boostedGhasts) {
+            Entity entity = getServer().getEntity(id);
+            if (entity instanceof HappyGhast ghast) {
+                removeSpeedModifier(ghast);
+            }
+        }
+        boostedGhasts.clear();
     }
 
     private void applySpeedModifier(HappyGhast ghast) {
+        applySpeedModifier(ghast, ghast.getUniqueId());
+    }
+
+    private void applySpeedModifier(HappyGhast ghast, UUID ghastId) {
         AttributeInstance flyingSpeed = ghast.getAttribute(Attribute.FLYING_SPEED);
         if (flyingSpeed == null) {
             return;
         }
 
-        double multiplier = isAboveClouds(ghast) ? cloudSpeed : speed;
-        // Vanilla Happy Ghast speed scales with FLYING_SPEED^2
-        // (getRiddenInput uses 3.9 * FLYING_SPEED; travel uses 5/3 * FLYING_SPEED).
-        // Entity.getInputVector normalizes input length above 1.0, so diagonal or
-        // ascending flight begins saturating earlier (~13.1x / ~8.8x) than level
-        // straight flight (~26.3x).
-        double targetAmount = Math.sqrt(multiplier) - 1.0;
-
+        double targetAmount = isAboveClouds(ghast, ghastId) ? cloudSpeedModifierAmount : speedModifierAmount;
         if (Math.abs(targetAmount) <= EPSILON) {
-            removeSpeedModifier(flyingSpeed);
-            boostedGhasts.remove(ghast.getUniqueId());
+            if (boostedGhasts.remove(ghastId)) {
+                flyingSpeed.removeModifier(speedModifierKey);
+            }
             return;
         }
 
@@ -847,7 +1095,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         if (existing != null) {
             if (existing.getOperation() == AttributeModifier.Operation.MULTIPLY_SCALAR_1
                     && Math.abs(existing.getAmount() - targetAmount) <= EPSILON) {
-                boostedGhasts.add(ghast.getUniqueId());
+                boostedGhasts.add(ghastId);
                 return;
             }
             flyingSpeed.removeModifier(existing);
@@ -859,25 +1107,17 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                 AttributeModifier.Operation.MULTIPLY_SCALAR_1,
                 EquipmentSlotGroup.ANY
         ));
-        boostedGhasts.add(ghast.getUniqueId());
+        boostedGhasts.add(ghastId);
     }
 
     private void removeSpeedModifier(HappyGhast ghast) {
         AttributeInstance flyingSpeed = ghast.getAttribute(Attribute.FLYING_SPEED);
         if (flyingSpeed != null) {
-            removeSpeedModifier(flyingSpeed);
+            flyingSpeed.removeModifier(speedModifierKey);
         }
     }
 
-    private void removeSpeedModifier(AttributeInstance flyingSpeed) {
-        AttributeModifier existing = flyingSpeed.getModifier(speedModifierKey);
-        if (existing != null) {
-            flyingSpeed.removeModifier(existing);
-        }
-    }
-
-    private boolean isAboveClouds(HappyGhast ghast) {
-        UUID ghastId = ghast.getUniqueId();
+    private boolean isAboveClouds(HappyGhast ghast, UUID ghastId) {
         World.Environment environment = ghast.getWorld().getEnvironment();
         if (environment == World.Environment.NETHER || environment == World.Environment.THE_END) {
             cloudBoostedGhasts.remove(ghastId);
@@ -885,21 +1125,28 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         }
 
         // Fallback during EntityMountEvent before the passenger list is updated.
-        double y = ghast.getLocation().getY() + ghast.getHeight();
+        boolean foundPlayer = false;
+        double y = 0.0;
         for (Entity passenger : ghast.getPassengers()) {
             if (passenger instanceof Player player && player.isOnline()) {
-                y = player.getLocation().getY();
+                y = player.getY();
+                foundPlayer = true;
                 break;
             }
+        }
+        if (!foundPlayer) {
+            y = ghast.getY() + ghast.getHeight();
         }
 
         boolean wasAbove = cloudBoostedGhasts.contains(ghastId);
         double threshold = wasAbove ? cloudHeight - CLOUD_HEIGHT_HYSTERESIS : cloudHeight;
         boolean isAbove = y >= threshold;
-        if (isAbove) {
-            cloudBoostedGhasts.add(ghastId);
-        } else {
-            cloudBoostedGhasts.remove(ghastId);
+        if (isAbove != wasAbove) {
+            if (isAbove) {
+                cloudBoostedGhasts.add(ghastId);
+            } else {
+                cloudBoostedGhasts.remove(ghastId);
+            }
         }
         return isAbove;
     }

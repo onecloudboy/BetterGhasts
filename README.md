@@ -30,7 +30,7 @@ Requires Java 25+.
 mvn clean package
 ```
 
-Output JAR: `target/betterghasts-2.0.2-26.2.jar`
+Output JAR: `target/betterghasts-2.1.0-26.2.jar`
 
 ## Installation
 
