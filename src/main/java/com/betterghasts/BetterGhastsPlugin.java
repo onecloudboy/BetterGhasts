@@ -1061,7 +1061,6 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     }
 
     private boolean updateRiddenGhasts(boolean scanAllPlayers) {
-        scratchRiddenGhasts.clear();
         try {
             if (scanAllPlayers) {
                 activeRiders.clear();
@@ -1078,7 +1077,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                 Iterator<UUID> riderIterator = activeRiders.iterator();
                 while (riderIterator.hasNext()) {
                     Player player = getServer().getPlayer(riderIterator.next());
-                    if (player != null && player.isOnline()
+                    if (player != null
                             && player.getVehicle() instanceof HappyGhast ghast
                             && ghast.isValid() && !ghast.isDead()) {
                         UUID ghastId = ghast.getUniqueId();
