@@ -1,6 +1,7 @@
 package com.betterghasts;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
@@ -43,6 +44,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDismountEvent;
 import org.bukkit.event.entity.EntityMountEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.world.EntitiesUnloadEvent;
 import org.bukkit.inventory.EquipmentSlotGroup;
 import org.bukkit.plugin.IllegalPluginAccessException;
@@ -99,6 +101,8 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
 
     private final Set<UUID> boostedGhasts = new HashSet<>();
     private final Set<UUID> cloudBoostedGhasts = new HashSet<>();
+    private final Set<UUID> activeRiders = new HashSet<>();
+    private final Set<UUID> scratchRiddenGhasts = new HashSet<>();
     private final Set<String> pendingDirtyKeys = new HashSet<>();
     private final AtomicBoolean reloadInProgress = new AtomicBoolean(false);
     private final AtomicBoolean saveInProgress = new AtomicBoolean(false);
@@ -107,6 +111,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     private NamespacedKey speedModifierKey;
     private BukkitTask updateTask;
     private Path configPath;
+    private String defaultConfigTemplate;
 
     private double speed = DEFAULT_SPEED;
     private double cloudSpeed = DEFAULT_CLOUD_SPEED;
@@ -133,6 +138,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     public void onEnable() {
         speedModifierKey = new NamespacedKey(this, "flight_speed_boost");
         configPath = getDataFolder().toPath().resolve("config.yml");
+        defaultConfigTemplate = loadDefaultConfigTemplate();
 
         saveDefaultConfig();
         loadSettings(getConfig());
@@ -172,13 +178,16 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
 
         removeAllBoostedModifiers();
         cloudBoostedGhasts.clear();
+        activeRiders.clear();
+        scratchRiddenGhasts.clear();
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityMount(EntityMountEvent event) {
-        if (event.getEntity() instanceof Player
+        if (event.getEntity() instanceof Player player
                 && event.getMount() instanceof HappyGhast ghast
                 && ghast.isValid() && !ghast.isDead()) {
+            activeRiders.add(player.getUniqueId());
             applySpeedModifier(ghast);
             ensureUpdateTaskRunning();
         }
@@ -186,23 +195,33 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerJoin(PlayerJoinEvent event) {
-        if (event.getPlayer().getVehicle() instanceof HappyGhast ghast
+        Player player = event.getPlayer();
+        if (player.getVehicle() instanceof HappyGhast ghast
                 && ghast.isValid() && !ghast.isDead()) {
+            activeRiders.add(player.getUniqueId());
             applySpeedModifier(ghast);
             ensureUpdateTaskRunning();
         }
     }
 
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        activeRiders.remove(event.getPlayer().getUniqueId());
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityDismount(EntityDismountEvent event) {
         if (event.getEntity() instanceof Player player
-                && event.getDismounted() instanceof HappyGhast ghast
-                && !hasOtherPlayerPassenger(ghast, player.getUniqueId())) {
-            UUID ghastId = ghast.getUniqueId();
-            if (boostedGhasts.remove(ghastId)) {
-                removeSpeedModifier(ghast);
+                && event.getDismounted() instanceof HappyGhast ghast) {
+            UUID playerId = player.getUniqueId();
+            activeRiders.remove(playerId);
+            if (!hasOtherPlayerPassenger(ghast, playerId)) {
+                UUID ghastId = ghast.getUniqueId();
+                if (boostedGhasts.remove(ghastId)) {
+                    removeSpeedModifier(ghast);
+                }
+                cloudBoostedGhasts.remove(ghastId);
             }
-            cloudBoostedGhasts.remove(ghastId);
         }
     }
 
@@ -595,25 +614,26 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             getServer().getScheduler().runTaskAsynchronously(this, () -> {
                 boolean handedOff = false;
                 try {
-                    String error = null;
+                    boolean failed = false;
                     try {
                         writeConfigAtomically(targetPath, snapshot);
                     } catch (Exception ex) {
-                        error = sanitizeForLog(ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+                        failed = true;
+                        String error = sanitizeForLog(ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+                        getLogger().warning("Failed to save config.yml: " + error);
                     }
 
                     if (!isEnabled()) {
                         return;
                     }
 
-                    String finalError = error;
+                    boolean finalFailed = failed;
                     getServer().getScheduler().runTask(this, () -> {
                         try {
-                            if (finalError != null) {
+                            if (finalFailed) {
                                 pendingDirtyKeys.addAll(inFlightKeys);
-                                getLogger().warning("Failed to save config.yml: " + finalError);
                                 CommandSender target = playerId != null ? getServer().getPlayer(playerId) : nonPlayerSender;
-                                if (target != null && isEnabled()) {
+                                if (target != null) {
                                     target.sendMessage(prefixed(
                                             "Updated in memory, but failed to save config.yml. Check console.",
                                             COLOR_ERROR
@@ -623,7 +643,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                         } finally {
                             inFlightKeys = Set.of();
                             saveInProgress.set(false);
-                            if (savePending && isEnabled()) {
+                            if (savePending) {
                                 UUID retryPlayerId = pendingSavePlayerId;
                                 CommandSender retryNonPlayer = pendingSaveNonPlayerSender;
                                 pendingSavePlayerId = null;
@@ -659,9 +679,19 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             if (parent != null) {
                 Files.createDirectories(parent);
             }
-            String content = Files.exists(targetPath)
-                    ? updateConfigContent(Files.readString(targetPath, StandardCharsets.UTF_8), snapshot)
-                    : renderConfigYaml(snapshot.speed(), snapshot.cloudSpeed(), snapshot.cloudHeight());
+            String content;
+            if (Files.exists(targetPath)) {
+                content = updateConfigContent(Files.readString(targetPath, StandardCharsets.UTF_8), snapshot);
+            } else {
+                ConfigSnapshot fullSnapshot = new ConfigSnapshot(
+                        snapshot.version(),
+                        snapshot.speed(),
+                        snapshot.cloudSpeed(),
+                        snapshot.cloudHeight(),
+                        Set.copyOf(CONFIG_KEYS)
+                );
+                content = updateConfigContent(defaultConfigTemplate, fullSnapshot);
+            }
 
             Path tempPath = targetPath.resolveSibling(targetPath.getFileName() + ".tmp");
             boolean moved = false;
@@ -695,7 +725,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         try {
             Files.writeString(
                     targetPath,
-                    renderConfigYaml(DEFAULT_SPEED, DEFAULT_CLOUD_SPEED, DEFAULT_CLOUD_HEIGHT),
+                    defaultConfigTemplate,
                     StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE_NEW
             );
@@ -771,27 +801,38 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             return null;
         }
         pos++;
+        int afterColon = pos;
+        boolean hasTab = false;
         while (pos < line.length() && (line.charAt(pos) == ' ' || line.charAt(pos) == '\t')) {
+            if (line.charAt(pos) == '\t') {
+                hasTab = true;
+            }
             pos++;
         }
+        String prefix = (pos == afterColon || hasTab)
+                ? line.substring(0, afterColon) + " "
+                : line.substring(0, pos);
         int commentIdx = line.indexOf('#', pos);
         if (commentIdx >= 0) {
             int wsStart = commentIdx;
             while (wsStart > pos && (line.charAt(wsStart - 1) == ' ' || line.charAt(wsStart - 1) == '\t')) {
                 wsStart--;
             }
-            return line.substring(0, pos) + formattedValue + line.substring(wsStart);
+            String commentPrefix = wsStart == commentIdx ? " " : "";
+            return prefix + formattedValue + commentPrefix + line.substring(wsStart);
         }
-        return line.substring(0, pos) + formattedValue;
+        return prefix + formattedValue;
     }
 
-    // Keep comments and layout in sync with src/main/resources/config.yml.
-    private static String renderConfigYaml(double speedValue, double cloudSpeedValue, double cloudHeightValue) {
-        return "# Flight speed multipliers (1.0 = vanilla, 0.25 to 25.0).\n"
-                + KEY_SPEED + ": " + speedValue + "\n"
-                + KEY_CLOUD_SPEED + ": " + cloudSpeedValue + "\n\n"
-                + "# Player Y-level for cloud boost (disabled in the Nether and the End).\n"
-                + KEY_CLOUD_HEIGHT + ": " + cloudHeightValue + "\n";
+    private String loadDefaultConfigTemplate() {
+        try (InputStream stream = getResource("config.yml")) {
+            if (stream != null) {
+                return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        } catch (IOException ex) {
+            getLogger().warning("Failed to read bundled config.yml template: " + sanitizeForLog(ex.getMessage()));
+        }
+        throw new IllegalStateException("Bundled config.yml resource is missing or unreadable.");
     }
 
     private void startAsyncReload(CommandSender sender) {
@@ -815,7 +856,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                 try {
                     YamlConfiguration loaded = null;
                     boolean missingFile = false;
-                    String error = null;
+                    boolean failed = false;
 
                     try {
                         synchronized (configFileLock) {
@@ -829,7 +870,9 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
                             }
                         }
                     } catch (IOException | InvalidConfigurationException | RuntimeException ex) {
-                        error = sanitizeForLog(ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+                        failed = true;
+                        String error = sanitizeForLog(ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+                        getLogger().warning("Failed to reload config.yml: " + error);
                     }
 
                     if (!isEnabled()) {
@@ -838,14 +881,11 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
 
                     YamlConfiguration finalLoaded = loaded;
                     boolean finalMissing = missingFile;
-                    String finalError = error;
+                    boolean finalFailed = failed;
                     getServer().getScheduler().runTask(this, () -> {
                         try {
-                            if (!isEnabled()) {
-                                return;
-                            }
                             CommandSender target = playerId != null ? getServer().getPlayer(playerId) : nonPlayerSender;
-                            finishReload(target, versionAtStart, finalLoaded, finalMissing, finalError);
+                            finishReload(target, versionAtStart, finalLoaded, finalMissing, finalFailed);
                         } finally {
                             reloadInProgress.set(false);
                         }
@@ -870,7 +910,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             long versionAtStart,
             YamlConfiguration loaded,
             boolean missingFile,
-            String error
+            boolean failed
     ) {
         if (versionAtStart != settingsVersion) {
             if (target != null) {
@@ -878,8 +918,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
             }
             return;
         }
-        if (error != null) {
-            getLogger().warning("Failed to reload config.yml: " + error);
+        if (failed) {
             if (target != null) {
                 target.sendMessage(prefixed("Failed to reload config.yml. Check console. Keeping previous settings.", COLOR_ERROR));
             }
@@ -887,6 +926,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         }
         if (missingFile) {
             resetToDefaults();
+            pendingDirtyKeys.clear();
             syncRiddenGhasts();
             getLogger().warning("config.yml was not found; recreated default config.");
             if (target != null) {
@@ -896,6 +936,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         }
 
         loadSettings(loaded);
+        pendingDirtyKeys.clear();
         syncRiddenGhasts();
         if (target != null) {
             target.sendMessage(prefixedWithSettings("Reloaded", COLOR_SUCCESS));
@@ -988,7 +1029,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     }
 
     private void syncRiddenGhasts() {
-        if (updateRiddenGhasts()) {
+        if (updateRiddenGhasts(true)) {
             ensureUpdateTaskRunning();
         } else {
             stopUpdateTask();
@@ -996,7 +1037,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     }
 
     private void pollRiddenGhasts() {
-        if (!updateRiddenGhasts()) {
+        if (!updateRiddenGhasts(false)) {
             stopUpdateTask();
         }
     }
@@ -1019,44 +1060,64 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
         }
     }
 
-    private boolean updateRiddenGhasts() {
-        Set<UUID> currentlyRidden = null;
-        for (Player player : getServer().getOnlinePlayers()) {
-            if (player.getVehicle() instanceof HappyGhast ghast && ghast.isValid() && !ghast.isDead()) {
-                if (currentlyRidden == null) {
-                    currentlyRidden = new HashSet<>();
-                }
-                UUID ghastId = ghast.getUniqueId();
-                if (currentlyRidden.add(ghastId)) {
-                    applySpeedModifier(ghast, ghastId);
-                }
-            }
-        }
-
-        if (currentlyRidden == null) {
-            removeAllBoostedModifiers();
-            cloudBoostedGhasts.clear();
-            return false;
-        }
-
-        if (!boostedGhasts.isEmpty()) {
-            Iterator<UUID> iterator = boostedGhasts.iterator();
-            while (iterator.hasNext()) {
-                UUID id = iterator.next();
-                if (!currentlyRidden.contains(id)) {
-                    Entity entity = getServer().getEntity(id);
-                    if (entity instanceof HappyGhast ghast) {
-                        removeSpeedModifier(ghast);
+    private boolean updateRiddenGhasts(boolean scanAllPlayers) {
+        scratchRiddenGhasts.clear();
+        try {
+            if (scanAllPlayers) {
+                activeRiders.clear();
+                for (Player player : getServer().getOnlinePlayers()) {
+                    if (player.getVehicle() instanceof HappyGhast ghast && ghast.isValid() && !ghast.isDead()) {
+                        activeRiders.add(player.getUniqueId());
+                        UUID ghastId = ghast.getUniqueId();
+                        if (scratchRiddenGhasts.add(ghastId)) {
+                            applySpeedModifier(ghast, ghastId);
+                        }
                     }
-                    iterator.remove();
+                }
+            } else {
+                Iterator<UUID> riderIterator = activeRiders.iterator();
+                while (riderIterator.hasNext()) {
+                    Player player = getServer().getPlayer(riderIterator.next());
+                    if (player != null && player.isOnline()
+                            && player.getVehicle() instanceof HappyGhast ghast
+                            && ghast.isValid() && !ghast.isDead()) {
+                        UUID ghastId = ghast.getUniqueId();
+                        if (scratchRiddenGhasts.add(ghastId)) {
+                            applySpeedModifier(ghast, ghastId);
+                        }
+                    } else {
+                        riderIterator.remove();
+                    }
                 }
             }
-        }
 
-        if (!cloudBoostedGhasts.isEmpty()) {
-            cloudBoostedGhasts.retainAll(currentlyRidden);
+            if (scratchRiddenGhasts.isEmpty()) {
+                removeAllBoostedModifiers();
+                cloudBoostedGhasts.clear();
+                return false;
+            }
+
+            if (!boostedGhasts.isEmpty()) {
+                Iterator<UUID> iterator = boostedGhasts.iterator();
+                while (iterator.hasNext()) {
+                    UUID id = iterator.next();
+                    if (!scratchRiddenGhasts.contains(id)) {
+                        Entity entity = getServer().getEntity(id);
+                        if (entity instanceof HappyGhast ghast) {
+                            removeSpeedModifier(ghast);
+                        }
+                        iterator.remove();
+                    }
+                }
+            }
+
+            if (!cloudBoostedGhasts.isEmpty()) {
+                cloudBoostedGhasts.retainAll(scratchRiddenGhasts);
+            }
+            return true;
+        } finally {
+            scratchRiddenGhasts.clear();
         }
-        return true;
     }
 
     private void removeAllBoostedModifiers() {
