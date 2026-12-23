@@ -84,7 +84,7 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
     private static final List<String> CLOUD_SPEED_SUGGESTIONS = List.of("1.0", "4.0");
     private static final List<String> CLOUD_HEIGHT_SUGGESTIONS = List.of("192.0", "196.0");
 
-    // Unified "Cloud & Slate" command palette.
+    // Palette
     private static final TextColor COLOR_BRAND = TextColor.color(0x7DD3FC);
     private static final TextColor COLOR_VALUE = TextColor.color(0xFFFFFF);
     private static final TextColor COLOR_LABEL = TextColor.color(0xA8B3C2);
@@ -787,11 +787,10 @@ public final class BetterGhastsPlugin extends JavaPlugin implements Listener, Ta
 
     // Keep comments and layout in sync with src/main/resources/config.yml.
     private static String renderConfigYaml(double speedValue, double cloudSpeedValue, double cloudHeightValue) {
-        return "# Speed multipliers (1.0 = vanilla, range 0.25 to 25.0).\n"
+        return "# Flight speed multipliers (1.0 = vanilla, 0.25 to 25.0).\n"
                 + KEY_SPEED + ": " + speedValue + "\n"
                 + KEY_CLOUD_SPEED + ": " + cloudSpeedValue + "\n\n"
-                + "# Player Y-level counted as above the clouds (vanilla Overworld clouds are Y=192 to Y=196, range -2048 to 2048).\n"
-                + "# Cloud speed boost is disabled in the Nether and the End.\n"
+                + "# Player Y-level for cloud boost (disabled in the Nether and the End).\n"
                 + KEY_CLOUD_HEIGHT + ": " + cloudHeightValue + "\n";
     }
 

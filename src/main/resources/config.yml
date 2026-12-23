@@ -1,7 +1,6 @@
-# Speed multipliers (1.0 = vanilla, range 0.25 to 25.0).
+# Flight speed multipliers (1.0 = vanilla, 0.25 to 25.0).
 speed: 2.0
 cloud-speed: 4.0
 
-# Player Y-level counted as above the clouds (vanilla Overworld clouds are Y=192 to Y=196, range -2048 to 2048).
-# Cloud speed boost is disabled in the Nether and the End.
+# Player Y-level for cloud boost (disabled in the Nether and the End).
 cloud-height: 196.0
